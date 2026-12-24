@@ -1,0 +1,292 @@
+package com.manacommunity.search.service;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.manacommunity.search.domain.SearchIndex;
+import com.manacommunity.search.domain.SearchModule;
+import com.manacommunity.search.domain.SearchVisibility;
+import com.manacommunity.search.dto.SearchResponse;
+import com.manacommunity.search.dto.SearchResultDto;
+import com.manacommunity.search.dto.SearchableItem;
+import com.manacommunity.search.repository.SearchIndexRepository;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Instant;
+import java.util.*;
+import java.util.stream.Collectors;
+
+/**
+ * Full-text search, indexing, autocomplete suggestions, and inter-community public discovery.
+ */
+@Service
+@RequiredArgsConstructor
+@Slf4j
+public class SearchService {
+
+    private static final List<SearchVisibility> COMMUNITY_VISIBILITIES =
+            List.of(SearchVisibility.PUBLIC, SearchVisibility.COMMUNITY);
+
+    private final SearchIndexRepository searchIndexRepository;
+    private final ObjectMapper objectMapper;
+
+    @Value("${search.engine:postgres}")
+    private String searchEngine;
+
+    @Transactional
+    public SearchIndex index(Long communityId, SearchableItem item) {
+        SearchIndex existing = searchIndexRepository
+                .findByCommunityIdAndModuleAndEntityId(communityId, item.module(), item.entityId())
+                .orElse(null);
+
+        String tagsText = item.tags() != null
+                ? item.tags().stream().filter(t -> t != null && !t.isBlank()).collect(Collectors.joining(","))
+                : null;
+        String metadataJson = toJson(item.metadata());
+        SearchVisibility visibility = item.visibility() != null ? item.visibility() : SearchVisibility.COMMUNITY;
+
+        if (existing != null) {
+            existing.setTitle(item.title());
+            existing.setSubtitle(item.subtitle());
+            existing.setDescription(item.description());
+            existing.setTags(tagsText);
+            existing.setImageUrl(item.imageUrl());
+            existing.setDeepLinkType(item.deepLinkType());
+            existing.setDeepLinkId(item.deepLinkId());
+            existing.setVisibility(visibility);
+            existing.setOwnerUserId(item.ownerUserId());
+            existing.setMetadata(metadataJson);
+            existing.setActive(true);
+            existing.setUpdatedAt(Instant.now());
+            return searchIndexRepository.save(existing);
+        }
+
+        SearchIndex created = SearchIndex.builder()
+                .communityId(communityId)
+                .module(item.module())
+                .entityId(item.entityId())
+                .title(item.title())
+                .subtitle(item.subtitle())
+                .description(item.description())
+                .tags(tagsText)
+                .imageUrl(item.imageUrl())
+                .deepLinkType(item.deepLinkType())
+                .deepLinkId(item.deepLinkId())
+                .visibility(visibility)
+                .ownerUserId(item.ownerUserId())
+                .metadata(metadataJson)
+                .build();
+        return searchIndexRepository.save(created);
+    }
+
+    @Transactional
+    public int indexBatch(Long communityId, List<SearchableItem> items) {
+        if (items == null || items.isEmpty()) return 0;
+        for (SearchableItem item : items) {
+            index(communityId, item);
+        }
+        return items.size();
+    }
+
+    @Transactional
+    public void deactivate(Long communityId, SearchModule module, String entityId) {
+        searchIndexRepository
+                .findByCommunityIdAndModuleAndEntityId(communityId, module, entityId)
+                .ifPresent(si -> {
+                    si.setActive(false);
+                    si.setUpdatedAt(Instant.now());
+                    searchIndexRepository.save(si);
+                });
+    }
+
+    @Transactional
+    public void remove(Long communityId, SearchModule module, String entityId) {
+        searchIndexRepository.deleteByCommunityIdAndModuleAndEntityId(communityId, module, entityId);
+    }
+
+    @Transactional(readOnly = true)
+    public SearchResponse searchCommunity(Long communityId, String query, List<String> modules, int page, int size) {
+        String cleanQuery = query.trim();
+        if ("postgres".equalsIgnoreCase(searchEngine)) {
+            int offset = page * size;
+            String modulesFilter = (modules == null || modules.isEmpty()) ? null : String.join(",", modules);
+            List<SearchResultDto> results = searchIndexRepository
+                    .searchFts(communityId, cleanQuery, modulesFilter, size, offset)
+                    .stream().map(this::mapRow).toList();
+            Map<String, Long> facets = toFacetMap(searchIndexRepository.countFacets(communityId, cleanQuery));
+            long total = facets.values().stream().mapToLong(Long::longValue).sum();
+            return new SearchResponse(results, facets, total, page, size);
+        }
+
+        List<SearchIndex> candidates = searchIndexRepository.findByCommunityIdAndActiveTrueAndVisibilityIn(
+                communityId, COMMUNITY_VISIBILITIES);
+        return executePortableSearch(candidates, cleanQuery, modules, page, size);
+    }
+
+    /**
+     * Searches across all communities for items marked {@code PUBLIC} visibility.
+     */
+    @Transactional(readOnly = true)
+    public SearchResponse discoverPublic(String query, List<String> modules, int page, int size) {
+        String cleanQuery = query.trim();
+        if ("postgres".equalsIgnoreCase(searchEngine)) {
+            int offset = page * size;
+            String modulesFilter = (modules == null || modules.isEmpty()) ? null : String.join(",", modules);
+            List<SearchResultDto> results = searchIndexRepository
+                    .searchPublicFts(cleanQuery, modulesFilter, size, offset)
+                    .stream().map(this::mapRow).toList();
+            Map<String, Long> facets = toFacetMap(searchIndexRepository.countPublicFacets(cleanQuery));
+            long total = facets.values().stream().mapToLong(Long::longValue).sum();
+            return new SearchResponse(results, facets, total, page, size);
+        }
+
+        List<SearchIndex> candidates = searchIndexRepository.findByActiveTrueAndVisibility(SearchVisibility.PUBLIC);
+        return executePortableSearch(candidates, cleanQuery, modules, page, size);
+    }
+
+    @Transactional(readOnly = true)
+    public List<String> suggestions(Long communityId, String prefix, int limit) {
+        if (prefix == null || prefix.isBlank()) return List.of();
+        int clamped = Math.min(Math.max(limit, 1), 20);
+        return searchIndexRepository.findTitleSuggestions(
+                        communityId, COMMUNITY_VISIBILITIES, prefix.trim(), PageRequest.of(0, clamped))
+                .stream()
+                .distinct()
+                .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Long> discoveryBreakdown(Long communityId) {
+        List<SearchIndex> items = searchIndexRepository.findByCommunityIdAndActiveTrueAndVisibilityIn(
+                communityId, COMMUNITY_VISIBILITIES);
+        return items.stream()
+                .collect(Collectors.groupingBy(si -> si.getModule().name(), TreeMap::new, Collectors.counting()));
+    }
+
+    private SearchResponse executePortableSearch(
+            List<SearchIndex> candidates, String query, List<String> modules, int page, int size) {
+        String lower = query.toLowerCase(Locale.ROOT);
+        String[] tokens = lower.split("\\s+");
+        Set<String> moduleFilter = modules == null || modules.isEmpty()
+                ? Set.of()
+                : modules.stream().map(m -> m.toUpperCase(Locale.ROOT)).collect(Collectors.toSet());
+
+        List<SearchResultDto> allMatched = new ArrayList<>();
+        Map<String, Long> facets = new TreeMap<>();
+
+        for (SearchIndex si : candidates) {
+            double score = scoreCandidate(si, lower, tokens);
+            if (score <= 0) continue;
+            String mod = si.getModule().name();
+            facets.merge(mod, 1L, Long::sum);
+            if (!moduleFilter.isEmpty() && !moduleFilter.contains(mod)) continue;
+            allMatched.add(toDto(si, score));
+        }
+
+        allMatched.sort(Comparator.comparingDouble(SearchResultDto::rank).reversed()
+                .thenComparing(SearchResultDto::title));
+
+        long total = moduleFilter.isEmpty()
+                ? facets.values().stream().mapToLong(Long::longValue).sum()
+                : allMatched.size();
+        int from = Math.min(page * size, allMatched.size());
+        int to = Math.min(from + size, allMatched.size());
+        return new SearchResponse(allMatched.subList(from, to), facets, total, page, size);
+    }
+
+    private double scoreCandidate(SearchIndex si, String fullQuery, String[] tokens) {
+        String title = safeLower(si.getTitle());
+        String subtitle = safeLower(si.getSubtitle());
+        String tags = safeLower(si.getTags());
+        String description = safeLower(si.getDescription());
+
+        double score = 0.0;
+        for (String token : tokens) {
+            if (token.isBlank()) continue;
+            boolean hit = false;
+            if (title.contains(token)) { score += 3.0; hit = true; }
+            if (subtitle.contains(token)) { score += 2.0; hit = true; }
+            if (tags.contains(token)) { score += 2.0; hit = true; }
+            if (description.contains(token)) { score += 1.0; hit = true; }
+            if (!hit) return 0.0;
+        }
+        if (title.startsWith(fullQuery)) score += 2.0;
+        return score;
+    }
+
+    private static String safeLower(String s) {
+        return s == null ? "" : s.toLowerCase(Locale.ROOT);
+    }
+
+    private SearchResultDto toDto(SearchIndex si, double rank) {
+        List<String> tags = (si.getTags() == null || si.getTags().isBlank())
+                ? List.of()
+                : Arrays.asList(si.getTags().split(","));
+        return new SearchResultDto(
+                String.valueOf(si.getId()),
+                si.getCommunityId(),
+                si.getModule().name(),
+                si.getTitle(),
+                si.getSubtitle(),
+                si.getDescription(),
+                si.getImageUrl(),
+                tags,
+                si.getDeepLinkType(),
+                si.getDeepLinkId(),
+                rank,
+                parseJson(si.getMetadata())
+        );
+    }
+
+    private SearchResultDto mapRow(Object[] row) {
+        String tagsStr = row[7] != null ? (String) row[7] : "";
+        List<String> tags = tagsStr.isBlank() ? List.of() : Arrays.asList(tagsStr.split(","));
+        String metadataStr = row[13] != null ? (String) row[13] : "{}";
+        double rank = row[17] != null ? ((Number) row[17]).doubleValue() : 0.0;
+        return new SearchResultDto(
+                String.valueOf(row[0]),
+                row[1] != null ? ((Number) row[1]).longValue() : null,
+                (String) row[2],
+                (String) row[4],
+                (String) row[5],
+                (String) row[6],
+                (String) row[8],
+                tags,
+                (String) row[9],
+                (String) row[10],
+                rank,
+                parseJson(metadataStr)
+        );
+    }
+
+    private Map<String, Long> toFacetMap(List<Object[]> rows) {
+        Map<String, Long> facets = new TreeMap<>();
+        for (Object[] row : rows) {
+            facets.put(String.valueOf(row[0]), ((Number) row[1]).longValue());
+        }
+        return facets;
+    }
+
+    private String toJson(Map<String, Object> map) {
+        if (map == null || map.isEmpty()) return "{}";
+        try {
+            return objectMapper.writeValueAsString(map);
+        } catch (JsonProcessingException e) {
+            return "{}";
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> parseJson(String json) {
+        if (json == null || json.isBlank()) return Map.of();
+        try {
+            return objectMapper.readValue(json, Map.class);
+        } catch (JsonProcessingException e) {
+            return Map.of();
+        }
+    }
+}

@@ -1,0 +1,19 @@
+package com.manacommunity.search.domain;
+
+/**
+ * Searchable modules across the ManaCommunity HUB platform.
+ */
+public enum SearchModule {
+    PERSON,
+    EVENT, POOJA,
+    SPORTS_EVENT, COACHING,
+    FOOD_RESTAURANT, FOOD_MENU_ITEM, GROCERY_PRODUCT, HOME_CHEF, FRESH_PRODUCT,
+    HOME_SERVICE, VENDOR,
+    MARKETPLACE_LISTING,
+    HEALTH_DOCTOR, HEALTH_CLINIC,
+    COURSE, WORKSHOP, EDUCATION_INSTITUTION,
+    TRIP, RIDE,
+    JOB, PROFESSIONAL_SERVICE,
+    NOTICE, COMMUNITY, GOVERNANCE_PROPOSAL,
+    DOCUMENT
+}
