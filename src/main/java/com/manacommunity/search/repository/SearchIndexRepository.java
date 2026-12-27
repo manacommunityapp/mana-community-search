@@ -27,6 +27,8 @@ public interface SearchIndexRepository extends JpaRepository<SearchIndex, Long> 
 
     List<SearchIndex> findByActiveTrueAndVisibility(SearchVisibility visibility);
 
+    Optional<SearchIndex> findByIdAndActiveTrueAndVisibility(Long id, SearchVisibility visibility);
+
     @Query("""
             SELECT si.title FROM SearchIndex si
             WHERE si.active = true

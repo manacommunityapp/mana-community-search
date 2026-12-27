@@ -103,10 +103,35 @@ class SearchControllerTest {
                 .andExpect(jsonPath("$[0]").value("Annual Tennis Open"));
 
         // Unauthenticated public explore exposes ONLY PUBLIC records (never COMMUNITY-scoped)
-        mockMvc.perform(get("/api/public/v1/explore").param("q", "Mangoes"))
+        String publicExploreJson = mockMvc.perform(get("/api/public/v1/explore").param("q", "Mangoes"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.total").value(1))
-                .andExpect(jsonPath("$.results[0].title").value("Organic Alphonso Mangoes"));
+                .andExpect(jsonPath("$.results[0].title").value("Organic Alphonso Mangoes"))
+                .andReturn().getResponse().getContentAsString();
+        String publicId = objectMapper.readTree(publicExploreJson).path("results").get(0).path("id").asText();
+
+        String communitySearchJson = mockMvc.perform(get("/api/v1/search")
+                        .param("q", "Tennis")
+                        .with(authentication(authFor(11L, 100L, "RESIDENT"))))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String communityItemId = objectMapper.readTree(communitySearchJson).path("results").get(0).path("id").asText();
+
+        // Single public listing detail succeeds for PUBLIC and returns 404 for COMMUNITY-scoped
+        mockMvc.perform(get("/api/public/v1/explore/listings/" + publicId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.title").value("Organic Alphonso Mangoes"));
+
+        mockMvc.perform(get("/api/public/v1/explore/listings/" + communityItemId))
+                .andExpect(status().isNotFound());
+
+        // Dynamic XML sitemap lists PUBLIC item URLs and NEVER COMMUNITY-scoped URLs
+        mockMvc.perform(get("/api/public/v1/explore/sitemap.xml"))
+                .andExpect(status().isOk())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_XML))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("/explore/listing/" + publicId)))
+                .andExpect(content().string(org.hamcrest.Matchers.not(
+                        org.hamcrest.Matchers.containsString("/explore/listing/" + communityItemId))));
 
         mockMvc.perform(get("/api/public/v1/explore").param("q", "Tennis"))
                 .andExpect(status().isOk())

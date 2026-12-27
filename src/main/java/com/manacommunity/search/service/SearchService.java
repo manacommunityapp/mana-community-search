@@ -212,6 +212,18 @@ public class SearchService {
                 .toList();
     }
 
+    @Transactional(readOnly = true)
+    public Optional<SearchResultDto> findPublicById(Long id) {
+        if (id == null) return Optional.empty();
+        return searchIndexRepository.findByIdAndActiveTrueAndVisibility(id, SearchVisibility.PUBLIC)
+                .map(si -> toDto(si, 1.0));
+    }
+
+    @Transactional(readOnly = true)
+    public List<SearchIndex> listPublicActive() {
+        return searchIndexRepository.findByActiveTrueAndVisibility(SearchVisibility.PUBLIC);
+    }
+
     private boolean matchesLocation(SearchIndex si, String termLower) {
         return safeLower(si.getSubtitle()).contains(termLower)
                 || safeLower(si.getDescription()).contains(termLower)
