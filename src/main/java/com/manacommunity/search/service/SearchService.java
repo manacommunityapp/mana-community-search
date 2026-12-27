@@ -159,6 +159,66 @@ public class SearchService {
                 .toList();
     }
 
+    /**
+     * Unauthenticated explore across strictly {@code PUBLIC} records with optional
+     * city/area/module filtering. Never exposes {@code COMMUNITY} or private items.
+     */
+    @Transactional(readOnly = true)
+    public SearchResponse explorePublic(
+            String query, String city, String area, List<String> modules, int page, int size) {
+        List<SearchIndex> candidates = searchIndexRepository.findByActiveTrueAndVisibility(SearchVisibility.PUBLIC);
+        String cleanQuery = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
+        String cleanCity = city == null ? "" : city.trim().toLowerCase(Locale.ROOT);
+        String cleanArea = area == null ? "" : area.trim().toLowerCase(Locale.ROOT);
+        Set<String> moduleFilter = modules == null || modules.isEmpty()
+                ? Set.of()
+                : modules.stream().filter(m -> m != null && !m.isBlank())
+                        .map(m -> m.trim().toUpperCase(Locale.ROOT))
+                        .collect(Collectors.toSet());
+
+        List<SearchResultDto> matched = new ArrayList<>();
+        Map<String, Long> facets = new TreeMap<>();
+        String[] tokens = cleanQuery.isEmpty() ? new String[0] : cleanQuery.split("\\s+");
+
+        for (SearchIndex si : candidates) {
+            if (!cleanCity.isEmpty() && !matchesLocation(si, cleanCity)) continue;
+            if (!cleanArea.isEmpty() && !matchesLocation(si, cleanArea)) continue;
+            double score = tokens.length == 0 ? 1.0 : scoreCandidate(si, cleanQuery, tokens);
+            if (score <= 0) continue;
+            String mod = si.getModule().name();
+            facets.merge(mod, 1L, Long::sum);
+            if (!moduleFilter.isEmpty() && !moduleFilter.contains(mod)) continue;
+            matched.add(toDto(si, score));
+        }
+
+        matched.sort(Comparator.comparingDouble(SearchResultDto::rank).reversed()
+                .thenComparing(SearchResultDto::title));
+        long total = moduleFilter.isEmpty()
+                ? facets.values().stream().mapToLong(Long::longValue).sum()
+                : matched.size();
+        int from = Math.min(page * size, matched.size());
+        int to = Math.min(from + size, matched.size());
+        return new SearchResponse(matched.subList(from, to), facets, total, page, size);
+    }
+
+    @Transactional(readOnly = true)
+    public List<String> publicSuggestions(String prefix, int limit) {
+        if (prefix == null || prefix.isBlank()) return List.of();
+        int clamped = Math.min(Math.max(limit, 1), 20);
+        return searchIndexRepository.findPublicTitleSuggestions(
+                        SearchVisibility.PUBLIC, prefix.trim(), PageRequest.of(0, clamped))
+                .stream()
+                .distinct()
+                .toList();
+    }
+
+    private boolean matchesLocation(SearchIndex si, String termLower) {
+        return safeLower(si.getSubtitle()).contains(termLower)
+                || safeLower(si.getDescription()).contains(termLower)
+                || safeLower(si.getTags()).contains(termLower)
+                || safeLower(si.getMetadata()).contains(termLower);
+    }
+
     @Transactional(readOnly = true)
     public Map<String, Long> discoveryBreakdown(Long communityId) {
         List<SearchIndex> items = searchIndexRepository.findByCommunityIdAndActiveTrueAndVisibilityIn(

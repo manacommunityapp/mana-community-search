@@ -29,6 +29,18 @@ public interface SearchIndexRepository extends JpaRepository<SearchIndex, Long> 
 
     @Query("""
             SELECT si.title FROM SearchIndex si
+            WHERE si.active = true
+              AND si.visibility = :visibility
+              AND LOWER(si.title) LIKE LOWER(CONCAT(:prefix, '%'))
+            ORDER BY si.updatedAt DESC
+            """)
+    List<String> findPublicTitleSuggestions(
+            @Param("visibility") SearchVisibility visibility,
+            @Param("prefix") String prefix,
+            Pageable pageable);
+
+    @Query("""
+            SELECT si.title FROM SearchIndex si
             WHERE si.communityId = :communityId
               AND si.active = true
               AND si.visibility IN :visibilities

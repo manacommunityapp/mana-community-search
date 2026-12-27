@@ -101,5 +101,24 @@ class SearchControllerTest {
                         .with(authentication(authFor(11L, 100L, "RESIDENT"))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0]").value("Annual Tennis Open"));
+
+        // Unauthenticated public explore exposes ONLY PUBLIC records (never COMMUNITY-scoped)
+        mockMvc.perform(get("/api/public/v1/explore").param("q", "Mangoes"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.results[0].title").value("Organic Alphonso Mangoes"));
+
+        mockMvc.perform(get("/api/public/v1/explore").param("q", "Tennis"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(0));
+
+        // Unauthenticated public discover endpoint works
+        mockMvc.perform(get("/api/v1/search/discover").param("q", "Mangoes"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(1));
+
+        // Unauthenticated private search remains blocked (401)
+        mockMvc.perform(get("/api/v1/search").param("q", "Tennis"))
+                .andExpect(status().isUnauthorized());
     }
 }
