@@ -125,6 +125,12 @@ class SearchControllerTest {
         mockMvc.perform(get("/api/public/v1/explore/listings/" + communityItemId))
                 .andExpect(status().isNotFound());
 
+        // Public categories count returns strictly PUBLIC modules (excludes COMMUNITY-only EVENT)
+        mockMvc.perform(get("/api/public/v1/explore/categories"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.FRESH_PRODUCT").value(1))
+                .andExpect(jsonPath("$.EVENT").doesNotExist());
+
         // Dynamic XML sitemap lists PUBLIC item URLs and NEVER COMMUNITY-scoped URLs
         mockMvc.perform(get("/api/public/v1/explore/sitemap.xml"))
                 .andExpect(status().isOk())

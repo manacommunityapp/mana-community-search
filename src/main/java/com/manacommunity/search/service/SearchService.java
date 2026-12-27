@@ -224,6 +224,12 @@ public class SearchService {
         return searchIndexRepository.findByActiveTrueAndVisibility(SearchVisibility.PUBLIC);
     }
 
+    @Transactional(readOnly = true)
+    public Map<String, Long> publicCategoryCounts() {
+        return searchIndexRepository.findByActiveTrueAndVisibility(SearchVisibility.PUBLIC).stream()
+                .collect(Collectors.groupingBy(si -> si.getModule().name(), TreeMap::new, Collectors.counting()));
+    }
+
     private boolean matchesLocation(SearchIndex si, String termLower) {
         return safeLower(si.getSubtitle()).contains(termLower)
                 || safeLower(si.getDescription()).contains(termLower)

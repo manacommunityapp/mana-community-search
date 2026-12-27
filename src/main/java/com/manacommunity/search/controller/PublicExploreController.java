@@ -70,6 +70,12 @@ public class PublicExploreController {
         return ResponseEntity.ok(searchService.explorePublic(null, city, area, type, Math.max(page, 0), clampedSize));
     }
 
+    @Operation(summary = "List active PUBLIC listing counts grouped by category module")
+    @GetMapping("/categories")
+    public ResponseEntity<java.util.Map<String, Long>> categories() {
+        return ResponseEntity.ok(searchService.publicCategoryCounts());
+    }
+
     @Operation(summary = "Get a single PUBLIC listing detail (404 if missing or non-public)")
     @GetMapping("/listings/{id}")
     public ResponseEntity<SearchResultDto> getPublicListing(@PathVariable Long id) {
