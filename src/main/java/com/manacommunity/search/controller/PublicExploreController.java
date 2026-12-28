@@ -58,16 +58,19 @@ public class PublicExploreController {
         return ResponseEntity.ok(searchService.publicSuggestions(q, limit));
     }
 
-    @Operation(summary = "Browse nearby public listings filtered by city, area, and category type")
+    @Operation(summary = "Browse nearby public listings filtered by city, area, geo-radius, and category type")
     @GetMapping("/nearby")
     public ResponseEntity<SearchResponse> nearby(
             @RequestParam(required = false) String city,
             @RequestParam(required = false) String area,
             @RequestParam(required = false) List<String> type,
+            @RequestParam(required = false) Double lat,
+            @RequestParam(required = false) Double lng,
+            @RequestParam(required = false) Double radiusKm,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
         int clampedSize = Math.min(Math.max(size, 1), 50);
-        return ResponseEntity.ok(searchService.explorePublic(null, city, area, type, Math.max(page, 0), clampedSize));
+        return ResponseEntity.ok(searchService.explorePublicGeo(null, city, area, type, lat, lng, radiusKm, Math.max(page, 0), clampedSize));
     }
 
     @Operation(summary = "List active PUBLIC listing counts grouped by category module")

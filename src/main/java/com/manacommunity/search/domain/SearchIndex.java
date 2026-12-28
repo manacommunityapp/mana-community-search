@@ -62,6 +62,18 @@ public class SearchIndex {
     @Column(name = "owner_user_id")
     private Long ownerUserId;
 
+    @Column(length = 100)
+    private String city;
+
+    @Column(length = 120)
+    private String area;
+
+    @Column(precision = 10, scale = 7)
+    private java.math.BigDecimal latitude;
+
+    @Column(precision = 10, scale = 7)
+    private java.math.BigDecimal longitude;
+
     @Column(columnDefinition = "TEXT")
     private String metadata;
 

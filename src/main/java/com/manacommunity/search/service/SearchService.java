@@ -166,10 +166,23 @@ public class SearchService {
     @Transactional(readOnly = true)
     public SearchResponse explorePublic(
             String query, String city, String area, List<String> modules, int page, int size) {
+        return explorePublicGeo(query, city, area, modules, null, null, null, page, size);
+    }
+
+    /**
+     * Geo-aware public discovery supporting optional Haversine radius filtering when
+     * {@code lat} and {@code lng} are supplied alongside explicit {@code city}/{@code area} columns.
+     */
+    @Transactional(readOnly = true)
+    public SearchResponse explorePublicGeo(
+            String query, String city, String area, List<String> modules,
+            Double lat, Double lng, Double radiusKm, int page, int size) {
         List<SearchIndex> candidates = searchIndexRepository.findByActiveTrueAndVisibility(SearchVisibility.PUBLIC);
         String cleanQuery = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
         String cleanCity = city == null ? "" : city.trim().toLowerCase(Locale.ROOT);
         String cleanArea = area == null ? "" : area.trim().toLowerCase(Locale.ROOT);
+        boolean useRadius = lat != null && lng != null;
+        double maxRadiusKm = (radiusKm == null || radiusKm <= 0) ? 15.0 : Math.min(radiusKm, 200.0);
         Set<String> moduleFilter = modules == null || modules.isEmpty()
                 ? Set.of()
                 : modules.stream().filter(m -> m != null && !m.isBlank())
@@ -181,10 +194,17 @@ public class SearchService {
         String[] tokens = cleanQuery.isEmpty() ? new String[0] : cleanQuery.split("\\s+");
 
         for (SearchIndex si : candidates) {
-            if (!cleanCity.isEmpty() && !matchesLocation(si, cleanCity)) continue;
-            if (!cleanArea.isEmpty() && !matchesLocation(si, cleanArea)) continue;
-            double score = tokens.length == 0 ? 1.0 : scoreCandidate(si, cleanQuery, tokens);
-            if (score <= 0) continue;
+            if (!cleanCity.isEmpty() && !matchesLocation(si, cleanCity, true)) continue;
+            if (!cleanArea.isEmpty() && !matchesLocation(si, cleanArea, false)) continue;
+            double distanceScore = 0.0;
+            if (useRadius) {
+                if (si.getLatitude() == null || si.getLongitude() == null) continue;
+                double km = haversineKm(lat, lng, si.getLatitude().doubleValue(), si.getLongitude().doubleValue());
+                if (km > maxRadiusKm) continue;
+                distanceScore = Math.max(0.0, (maxRadiusKm - km) / maxRadiusKm);
+            }
+            double score = tokens.length == 0 ? 1.0 + distanceScore : scoreCandidate(si, cleanQuery, tokens) + distanceScore;
+            if (tokens.length > 0 && score <= distanceScore) continue;
             String mod = si.getModule().name();
             facets.merge(mod, 1L, Long::sum);
             if (!moduleFilter.isEmpty() && !moduleFilter.contains(mod)) continue;
@@ -230,11 +250,25 @@ public class SearchService {
                 .collect(Collectors.groupingBy(si -> si.getModule().name(), TreeMap::new, Collectors.counting()));
     }
 
-    private boolean matchesLocation(SearchIndex si, String termLower) {
+    private boolean matchesLocation(SearchIndex si, String termLower, boolean isCity) {
+        String explicit = isCity ? si.getCity() : si.getArea();
+        if (explicit != null && !explicit.isBlank()) {
+            return explicit.toLowerCase(Locale.ROOT).contains(termLower);
+        }
         return safeLower(si.getSubtitle()).contains(termLower)
                 || safeLower(si.getDescription()).contains(termLower)
                 || safeLower(si.getTags()).contains(termLower)
                 || safeLower(si.getMetadata()).contains(termLower);
+    }
+
+    private static double haversineKm(double lat1, double lon1, double lat2, double lon2) {
+        double r = 6371.0;
+        double dLat = Math.toRadians(lat2 - lat1);
+        double dLon = Math.toRadians(lon2 - lon1);
+        double a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+                + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
+                * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+        return 2 * r * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     }
 
     @Transactional(readOnly = true)
