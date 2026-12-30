@@ -17,6 +17,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeParseException;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -30,6 +33,11 @@ public class SearchService {
 
     private static final List<SearchVisibility> COMMUNITY_VISIBILITIES =
             List.of(SearchVisibility.PUBLIC, SearchVisibility.COMMUNITY);
+
+    private static final Set<String> EXCLUDED_PUBLIC_STATUSES = Set.of(
+            "DRAFT", "UNPUBLISHED", "PRIVATE", "INVITE_ONLY", "MEMBERS_ONLY",
+            "COMMUNITY", "ARCHIVED", "EXPIRED", "CANCELLED", "HIDDEN", "SUSPENDED"
+    );
 
     private final SearchIndexRepository searchIndexRepository;
     private final ObjectMapper objectMapper;
@@ -133,18 +141,25 @@ public class SearchService {
     @Transactional(readOnly = true)
     public SearchResponse discoverPublic(String query, List<String> modules, int page, int size) {
         String cleanQuery = query.trim();
+        Instant now = Instant.now();
         if ("postgres".equalsIgnoreCase(searchEngine)) {
             int offset = page * size;
             String modulesFilter = (modules == null || modules.isEmpty()) ? null : String.join(",", modules);
             List<SearchResultDto> results = searchIndexRepository
                     .searchPublicFts(cleanQuery, modulesFilter, size, offset)
-                    .stream().map(this::mapRow).toList();
+                    .stream()
+                    .map(this::mapRow)
+                    .filter(dto -> isMetadataPubliclyDiscoverable(dto.metadata(), now))
+                    .toList();
             Map<String, Long> facets = toFacetMap(searchIndexRepository.countPublicFacets(cleanQuery));
             long total = facets.values().stream().mapToLong(Long::longValue).sum();
             return new SearchResponse(results, facets, total, page, size);
         }
 
-        List<SearchIndex> candidates = searchIndexRepository.findByActiveTrueAndVisibility(SearchVisibility.PUBLIC);
+        List<SearchIndex> candidates = searchIndexRepository.findByActiveTrueAndVisibility(SearchVisibility.PUBLIC)
+                .stream()
+                .filter(si -> isPubliclyDiscoverable(si, now))
+                .toList();
         return executePortableSearch(candidates, cleanQuery, modules, page, size);
     }
 
@@ -177,6 +192,7 @@ public class SearchService {
     public SearchResponse explorePublicGeo(
             String query, String city, String area, List<String> modules,
             Double lat, Double lng, Double radiusKm, int page, int size) {
+        Instant now = Instant.now();
         List<SearchIndex> candidates = searchIndexRepository.findByActiveTrueAndVisibility(SearchVisibility.PUBLIC);
         String cleanQuery = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
         String cleanCity = city == null ? "" : city.trim().toLowerCase(Locale.ROOT);
@@ -194,6 +210,7 @@ public class SearchService {
         String[] tokens = cleanQuery.isEmpty() ? new String[0] : cleanQuery.split("\\s+");
 
         for (SearchIndex si : candidates) {
+            if (!isPubliclyDiscoverable(si, now)) continue;
             if (!cleanCity.isEmpty() && !matchesLocation(si, cleanCity, true)) continue;
             if (!cleanArea.isEmpty() && !matchesLocation(si, cleanArea, false)) continue;
             double distanceScore = 0.0;
@@ -225,29 +242,89 @@ public class SearchService {
     public List<String> publicSuggestions(String prefix, int limit) {
         if (prefix == null || prefix.isBlank()) return List.of();
         int clamped = Math.min(Math.max(limit, 1), 20);
-        return searchIndexRepository.findPublicTitleSuggestions(
-                        SearchVisibility.PUBLIC, prefix.trim(), PageRequest.of(0, clamped))
-                .stream()
+        String cleanPrefix = prefix.trim().toLowerCase(Locale.ROOT);
+        Instant now = Instant.now();
+        return searchIndexRepository.findByActiveTrueAndVisibility(SearchVisibility.PUBLIC).stream()
+                .filter(si -> isPubliclyDiscoverable(si, now))
+                .sorted(Comparator.comparing(SearchIndex::getUpdatedAt, Comparator.nullsLast(Comparator.reverseOrder())))
+                .map(SearchIndex::getTitle)
+                .filter(t -> t != null && t.toLowerCase(Locale.ROOT).startsWith(cleanPrefix))
                 .distinct()
+                .limit(clamped)
                 .toList();
     }
 
     @Transactional(readOnly = true)
     public Optional<SearchResultDto> findPublicById(Long id) {
         if (id == null) return Optional.empty();
+        Instant now = Instant.now();
         return searchIndexRepository.findByIdAndActiveTrueAndVisibility(id, SearchVisibility.PUBLIC)
+                .filter(si -> isPubliclyDiscoverable(si, now))
                 .map(si -> toDto(si, 1.0));
     }
 
     @Transactional(readOnly = true)
     public List<SearchIndex> listPublicActive() {
-        return searchIndexRepository.findByActiveTrueAndVisibility(SearchVisibility.PUBLIC);
+        Instant now = Instant.now();
+        return searchIndexRepository.findByActiveTrueAndVisibility(SearchVisibility.PUBLIC).stream()
+                .filter(si -> isPubliclyDiscoverable(si, now))
+                .toList();
     }
 
     @Transactional(readOnly = true)
     public Map<String, Long> publicCategoryCounts() {
+        Instant now = Instant.now();
         return searchIndexRepository.findByActiveTrueAndVisibility(SearchVisibility.PUBLIC).stream()
+                .filter(si -> isPubliclyDiscoverable(si, now))
                 .collect(Collectors.groupingBy(si -> si.getModule().name(), TreeMap::new, Collectors.counting()));
+    }
+
+    private boolean isPubliclyDiscoverable(SearchIndex si, Instant now) {
+        if (si == null || !si.isActive() || si.getVisibility() != SearchVisibility.PUBLIC) {
+            return false;
+        }
+        return isMetadataPubliclyDiscoverable(parseJson(si.getMetadata()), now);
+    }
+
+    private boolean isMetadataPubliclyDiscoverable(Map<String, Object> meta, Instant now) {
+        if (meta == null || meta.isEmpty()) {
+            return true;
+        }
+        Object published = meta.get("published");
+        if (Boolean.FALSE.equals(published) || (published instanceof String s && "false".equalsIgnoreCase(s.trim()))) {
+            return false;
+        }
+        for (String key : List.of("status", "publicationStatus", "visibility")) {
+            Object raw = meta.get(key);
+            if (raw != null) {
+                String upper = String.valueOf(raw).trim().toUpperCase(Locale.ROOT);
+                if (EXCLUDED_PUBLIC_STATUSES.contains(upper)) {
+                    return false;
+                }
+            }
+        }
+        for (String key : List.of("expiresAt", "endDate", "validUntil", "expiryDate")) {
+            Instant expiry = parseExpiryInstant(meta.get(key));
+            if (expiry != null && !expiry.isAfter(now)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Instant parseExpiryInstant(Object raw) {
+        if (raw == null) return null;
+        String value = String.valueOf(raw).trim();
+        if (value.isEmpty()) return null;
+        try {
+            return Instant.parse(value);
+        } catch (DateTimeParseException ignored) {
+            try {
+                return LocalDate.parse(value).plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC);
+            } catch (DateTimeParseException ignoredAgain) {
+                return null;
+            }
+        }
     }
 
     private boolean matchesLocation(SearchIndex si, String termLower, boolean isCity) {

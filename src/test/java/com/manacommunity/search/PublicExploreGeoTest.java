@@ -52,4 +52,54 @@ class PublicExploreGeoTest {
         assertEquals(1, near.total());
         assertEquals("Miyapur Badminton", near.results().get(0).title());
     }
+
+    @Test
+    @DisplayName("excludes expired, unpublished, and non-public entries uniformly across explore, lookup, counts, suggestions, and sitemap")
+    void excludesExpiredUnpublishedAndPrivateEntriesConsistently() {
+        SearchIndexRepository repo = mock(SearchIndexRepository.class);
+        SearchService service = new SearchService(repo, new ObjectMapper());
+
+        SearchIndex activePublic = SearchIndex.builder()
+                .id(10L).communityId(1L).module(SearchModule.EVENT).entityId("e1")
+                .title("Summer Fair").city("Hyderabad")
+                .deepLinkType("EVENT").deepLinkId("e1")
+                .visibility(SearchVisibility.PUBLIC).active(true)
+                .metadata("{\"published\":true,\"expiresAt\":\"2099-01-01T00:00:00Z\"}").build();
+
+        SearchIndex expired = SearchIndex.builder()
+                .id(11L).communityId(1L).module(SearchModule.EVENT).entityId("e2")
+                .title("Summer Expired Gala").city("Hyderabad")
+                .deepLinkType("EVENT").deepLinkId("e2")
+                .visibility(SearchVisibility.PUBLIC).active(true)
+                .metadata("{\"expiresAt\":\"2020-01-01T00:00:00Z\"}").build();
+
+        SearchIndex unpublished = SearchIndex.builder()
+                .id(12L).communityId(1L).module(SearchModule.SPORTS_EVENT).entityId("s9")
+                .title("Summer Draft League").city("Hyderabad")
+                .deepLinkType("SPORTS").deepLinkId("s9")
+                .visibility(SearchVisibility.PUBLIC).active(true)
+                .metadata("{\"published\":false,\"publicationStatus\":\"DRAFT\"}").build();
+
+        SearchIndex privateStatus = SearchIndex.builder()
+                .id(13L).communityId(1L).module(SearchModule.HOME_SERVICE).entityId("sv9")
+                .title("Summer Private Desk").city("Hyderabad")
+                .deepLinkType("HOME_SERVICE").deepLinkId("sv9")
+                .visibility(SearchVisibility.PUBLIC).active(true)
+                .metadata("{\"status\":\"PRIVATE\"}").build();
+
+        when(repo.findByActiveTrueAndVisibility(SearchVisibility.PUBLIC))
+                .thenReturn(List.of(activePublic, expired, unpublished, privateStatus));
+        when(repo.findByIdAndActiveTrueAndVisibility(11L, SearchVisibility.PUBLIC))
+                .thenReturn(java.util.Optional.of(expired));
+        when(repo.findByIdAndActiveTrueAndVisibility(12L, SearchVisibility.PUBLIC))
+                .thenReturn(java.util.Optional.of(unpublished));
+
+        assertEquals(1, service.explorePublic(null, "hyderabad", null, null, 0, 20).total());
+        assertEquals(1L, service.publicCategoryCounts().get("EVENT"));
+        assertFalse(service.publicCategoryCounts().containsKey("SPORTS_EVENT"));
+        assertEquals(List.of("Summer Fair"), service.publicSuggestions("Summer", 10));
+        assertEquals(1, service.listPublicActive().size());
+        assertTrue(service.findPublicById(11L).isEmpty());
+        assertTrue(service.findPublicById(12L).isEmpty());
+    }
 }
